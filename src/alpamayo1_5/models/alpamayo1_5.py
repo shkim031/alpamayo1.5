@@ -215,6 +215,22 @@ class Alpamayo1_5(ReasoningVLA):
 
         return position_ids, attention_mask
 
+    @staticmethod
+    def _move_cache_to_device(cache: Any, device: torch.device) -> Any:
+        """Move a DynamicCache's per-layer key/value tensors to ``device`` in place.
+
+        The diffusion expert reuses the VLM's KV cache as its attention prefix, so
+        when the expert lives on a different device than the VLM (e.g. multi-GPU
+        model-parallel inference) the cache must be relocated to the expert's
+        device. No-op when the cache already lives on ``device``.
+        """
+        for layer in getattr(cache, "layers", []):
+            if getattr(layer, "keys", None) is not None:
+                layer.keys = layer.keys.to(device)
+                layer.values = layer.values.to(device)
+                layer.device = device
+        return cache
+
     def sample_trajectories_from_data_with_vlm_rollout(
         self,
         data: dict[str, Any],
@@ -258,6 +274,11 @@ class Alpamayo1_5(ReasoningVLA):
         }
         input_ids = self.fuse_traj_tokens(input_ids, traj_data_vlm)
         device = input_ids.device
+        # The diffusion expert may live on a different device than the VLM
+        # (model-parallel multi-GPU inference). All expert-stage tensors run on
+        # ``expert_device``; it equals ``device`` for single-GPU, making the
+        # cross-device moves below no-ops.
+        expert_device = next(self.expert.parameters()).device
 
         # 1) run autoregressive generation for the VLM
         max_generation_length = kwargs.get(
@@ -303,6 +324,8 @@ class Alpamayo1_5(ReasoningVLA):
         )
         prompt_cache = vlm_outputs.past_key_values
         prefill_seq_len = prompt_cache.get_seq_length()
+        # Relocate the VLM KV cache onto the expert's device for the diffusion stage.
+        prompt_cache = self._move_cache_to_device(prompt_cache, expert_device)
 
         b_star = vlm_outputs.sequences.shape[0]
         n_diffusion_tokens = self.action_space.get_action_space_dims()[0]
@@ -314,13 +337,14 @@ class Alpamayo1_5(ReasoningVLA):
         prefix_mask = tokenized_data.get("attention_mask")
         if prefix_mask is not None:
             prefix_mask = torch.repeat_interleave(prefix_mask, n_samples_total, dim=0)
+            prefix_mask = prefix_mask.to(expert_device)
         position_ids, attention_mask = self._build_expert_pos_ids_and_attn_mask(
             offset=offset,
             rope_deltas=vlm_outputs.rope_deltas,
             kv_cache_seq_len=prefill_seq_len,
             n_diffusion_tokens=n_diffusion_tokens,
             b_star=b_star,
-            device=device,
+            device=expert_device,
             prefix_mask=prefix_mask,
         )
 
@@ -368,10 +392,13 @@ class Alpamayo1_5(ReasoningVLA):
         sampled_action = self.diffusion.sample(
             batch_size=total_batch,
             step_fn=step_fn,
-            device=device,
+            device=expert_device,
             return_all_steps=False,
             **diffusion_kwargs,
         )
+        # Bring actions back to the main device; ego history and the action space
+        # live alongside the VLM.
+        sampled_action = sampled_action.to(device)
 
         # Repeat history to align with num_traj_samples
         hist_xyz_rep = einops.repeat(
@@ -448,6 +475,11 @@ class Alpamayo1_5(ReasoningVLA):
         }
         input_ids = self.fuse_traj_tokens(input_ids, traj_data_vlm)
         device = input_ids.device
+        # The diffusion expert may live on a different device than the VLM
+        # (model-parallel multi-GPU inference). All expert-stage tensors run on
+        # ``expert_device``; it equals ``device`` for single-GPU, making the
+        # cross-device moves below no-ops.
+        expert_device = next(self.expert.parameters()).device
 
         # 1) run autoregressive generation for the VLM
         max_generation_length = kwargs.get(
@@ -495,6 +527,8 @@ class Alpamayo1_5(ReasoningVLA):
             pad_token_id=self.tokenizer.pad_token_id,
         )
         prompt_cache = vlm_outputs.past_key_values
+        # Relocate the VLM KV cache onto the expert's device for the diffusion stage.
+        prompt_cache = self._move_cache_to_device(prompt_cache, expert_device)
 
         b_star = vlm_outputs.sequences.shape[0]
         n_diffusion_tokens = self.action_space.get_action_space_dims()[0]
@@ -506,13 +540,14 @@ class Alpamayo1_5(ReasoningVLA):
         prefix_mask = tokenized_data.get("attention_mask")
         if prefix_mask is not None:
             prefix_mask = torch.repeat_interleave(prefix_mask, n_samples_total, dim=0)
+            prefix_mask = prefix_mask.to(expert_device)
         position_ids, attention_mask = self._build_expert_pos_ids_and_attn_mask(
             offset=offset,
             rope_deltas=vlm_outputs.rope_deltas,
             kv_cache_seq_len=prompt_cache.get_seq_length(),
             n_diffusion_tokens=n_diffusion_tokens,
             b_star=b_star,
-            device=device,
+            device=expert_device,
             prefix_mask=prefix_mask,
         )
 
@@ -575,6 +610,8 @@ class Alpamayo1_5(ReasoningVLA):
         unguided_prompt_cache = unguided_vlm_outputs.past_key_values
         del unguided_vlm_outputs.logits
         torch.cuda.empty_cache()
+        # Relocate the unguided KV cache onto the expert's device for the diffusion stage.
+        unguided_prompt_cache = self._move_cache_to_device(unguided_prompt_cache, expert_device)
 
         full_unguided_tokens = torch.cat(
             [torch.repeat_interleave(unguided_input_ids, n_samples_total, dim=0), generated_tokens],
@@ -588,14 +625,14 @@ class Alpamayo1_5(ReasoningVLA):
         )
         unguided_prefix_mask_repeated = torch.repeat_interleave(
             unguided_prefix_mask, n_samples_total, dim=0
-        )
+        ).to(expert_device)
         unguided_position_ids, unguided_attention_mask = self._build_expert_pos_ids_and_attn_mask(
             offset=unguided_offset,
             rope_deltas=unguided_vlm_outputs.rope_deltas,
             kv_cache_seq_len=unguided_prompt_cache.get_seq_length(),
             n_diffusion_tokens=n_diffusion_tokens,
             b_star=b_star,
-            device=device,
+            device=expert_device,
             prefix_mask=unguided_prefix_mask_repeated,
         )
 
@@ -658,10 +695,13 @@ class Alpamayo1_5(ReasoningVLA):
                 attention_mask=unguided_attention_mask,
                 position_ids=unguided_position_ids,
             ),
-            device=device,
+            device=expert_device,
             return_all_steps=False,
             **diffusion_kwargs,
         )
+        # Bring actions back to the main device; ego history and the action space
+        # live alongside the VLM.
+        sampled_action = sampled_action.to(device)
 
         # Repeat history to align with num_traj_samples
         hist_xyz_rep = einops.repeat(
